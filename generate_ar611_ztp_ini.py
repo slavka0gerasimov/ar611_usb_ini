@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
 Generate Huawei AR611 (AR600/AR6100 V300) ZTP intermediate files.
+
+Compatible with Python 3.7+ (Debian 10–13; Debian 13 recommended).
+LF (Unix) line endings in generated INI files.
 
 Modes:
   usb         -> usb.ini     (USB-based deployment index; default)
@@ -34,11 +38,14 @@ import argparse
 import csv
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
+if sys.version_info < (3, 7):
+    sys.stderr.write("error: Python 3.7+ required (Debian 10+ / Debian 13)\n")
+    raise SystemExit(1)
 
 MAC_RE = re.compile(r"^[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$", re.IGNORECASE)
 MAX_USB_DEVICES = 100
@@ -190,7 +197,8 @@ def load_xlsx(path: Path, defaults: DeviceEntry, sheet: Optional[str]) -> List[D
         import openpyxl
     except ImportError as exc:
         raise SystemExit(
-            "openpyxl is required for Excel input. Install: pip install openpyxl"
+            "openpyxl is required for Excel input. "
+            "Debian: sudo apt install python3-openpyxl  |  pip: pip3 install openpyxl"
         ) from exc
 
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -216,15 +224,21 @@ def load_xlsx(path: Path, defaults: DeviceEntry, sheet: Optional[str]) -> List[D
 def make_sn(value: Optional[str] = None) -> str:
     """USB deployment flag: YYYYMMDD.HHMMSS — change on each redeploy."""
     if value:
-        if not re.fullmatch(r"\d{8}\.\d{6}", value):
-            raise ValueError(f"SN must be YYYYMMDD.HHMMSS (got {value!r})")
+        if not re.match(r"^\d{8}\.\d{6}$", value):
+            raise ValueError("SN must be YYYYMMDD.HHMMSS (got {!r})".format(value))
         return value
     return datetime.now().strftime("%Y%m%d.%H%M%S")
 
 
+def write_text_lf(path: Path, text: str) -> None:
+    """Write text with Unix LF endings (portable across Python 3.7+ / Windows / Linux)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="ascii", newline="\n") as fh:
+        fh.write(text)
+
+
 def build_usb_ini(
     devices: Sequence[DeviceEntry],
-    *,
     sn: str,
     ems_online: str = "NO",
 ) -> str:
@@ -408,8 +422,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         sys.stdout.write(text)
     else:
-        out.write_text(text, encoding="ascii", newline="\n")
-        print(f"Wrote {len(devices)} device(s) [{args.mode}] -> {out}")
+        write_text_lf(out, text)
+        print(
+            "Wrote {} device(s) [{}] -> {}".format(len(devices), args.mode, out)
+        )
     return 0
 
 
@@ -417,5 +433,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (ValueError, OSError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        sys.stderr.write("error: {}\n".format(exc))
         raise SystemExit(1)

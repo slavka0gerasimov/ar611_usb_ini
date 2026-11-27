@@ -2,7 +2,7 @@
 
 Скрипт `generate_ar611_ztp_ini.py` собирает индексный файл для USB-based deployment Huawei AR611 (серия AR600/AR6100, VRP V300).
 
-По умолчанию пишет **`usb.ini`** в формате:
+По умолчанию пишет **`usb.ini`** (Unix LF) в формате:
 
 ```text
 BEGIN AR
@@ -17,21 +17,52 @@ END AR
 
 ## Требования
 
-- Python 3.9+
-- для Excel: `pip install openpyxl`
+| ОС | Python | Примечание |
+| --- | --- | --- |
+| **Debian 13** | 3.13 | рекомендуется |
+| Debian 12 / 11 / 10 | 3.11 / 3.9 / 3.7 | поддерживается |
+| Debian 7 | 3.2 | **не поддерживается** (нужен 3.7+) |
 
-## Быстрый старт
+- базовые зависимости: только стандартная библиотека Python 3
+- для Excel: пакет `python3-openpyxl`
 
-```powershell
+## Установка на Debian
+
+```bash
+sudo apt update
+sudo apt install -y python3
+# опционально, для --xlsx:
+sudo apt install -y python3-openpyxl
+
+chmod +x install-debian.sh generate_ar611_ztp_ini.py
+sudo ./install-debian.sh
+# появится команда: generate-ar611-ztp-ini
+```
+
+Без установки в систему:
+
+```bash
+chmod +x generate_ar611_ztp_ini.py
+./generate_ar611_ztp_ini.py --help
+# или
+python3 generate_ar611_ztp_ini.py --help
+```
+
+## Быстрый старт (Linux)
+
+```bash
 # из CSV-образца
-py -3 generate_ar611_ztp_ini.py --csv ar611_ztp_devices.example.csv -o usb.ini
+python3 generate_ar611_ztp_ini.py --csv ar611_ztp_devices.example.csv -o usb.ini
 
 # одно устройство (подходит всем, ESN/MAC=DEFAULT)
-py -3 generate_ar611_ztp_ini.py --device "esn=DEFAULT,mac=DEFAULT,cfgfile=site.cfg,vrpfile=AR611W_V300R022C00SPC200.cc,vrpver=V300R022C00SPC200"
+python3 generate_ar611_ztp_ini.py \
+  --device "esn=DEFAULT,mac=DEFAULT,cfgfile=site.cfg,vrpfile=AR611W_V300R022C00SPC200.cc,vrpver=V300R022C00SPC200"
 
 # только посмотреть результат
-py -3 generate_ar611_ztp_ini.py --csv ar611_ztp_devices.example.csv --dry-run
+python3 generate_ar611_ztp_ini.py --csv ar611_ztp_devices.example.csv --dry-run
 ```
+
+Windows (если нужно): `py -3 generate_ar611_ztp_ini.py ...`
 
 ## CSV / Excel
 
@@ -54,12 +85,21 @@ py -3 generate_ar611_ztp_ini.py --csv ar611_ztp_devices.example.csv --dry-run
 ## Раскладка на USB
 
 1. Сгенерировать `usb.ini`.
-2. Положить в **корень** флешки (FAT32):
+2. Смонтировать флешку (FAT32) и положить в **корень**:
    - `usb.ini`
    - файлы из `FILENAME*` (`.cc`, `.cfg`, `.pat`, …)
+
+```bash
+# пример: флешка смонтирована в /media/$USER/USB
+python3 generate_ar611_ztp_ini.py --csv devices.csv -o /media/$USER/USB/usb.ini
+cp AR611W_*.cc site.cfg /media/$USER/USB/
+sync
+```
+
 3. При повторном пролитии на то же устройство сменить `--sn` (`YYYYMMDD.HHMMSS`) — иначе роутер может не стартовать USB ZTP.
 
-> На части ПО Huawei индекс официально называется `USB_AR.ini` / `usb_ar.ini`. Если устройство не подхватывает файл, переименуйте `usb.ini` → `USB_AR.ini`.
+> На части ПО Huawei индекс официально называется `USB_AR.ini` / `usb_ar.ini`. Если устройство не подхватывает файл:
+> `mv usb.ini USB_AR.ini`
 
 ## Полезные флаги
 
@@ -74,8 +114,9 @@ py -3 generate_ar611_ztp_ini.py --csv ar611_ztp_devices.example.csv --dry-run
 
 ## Auto-Config (сеть)
 
-```powershell
-py -3 generate_ar611_ztp_ini.py --mode autoconfig --csv ar611_ztp_devices.example.csv -o arnet.ini
+```bash
+python3 generate_ar611_ztp_ini.py --mode autoconfig \
+  --csv ar611_ztp_devices.example.csv -o arnet.ini
 ```
 
 Файл `arnet.ini` кладётся на FTP/TFTP/SFTP (без DHCP Option 67). В этом режиме `cfgfile` обязателен, `MAC`/`ESN` — реальные (не `DEFAULT`).
