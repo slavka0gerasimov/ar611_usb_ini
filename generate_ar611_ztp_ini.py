@@ -36,20 +36,27 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 if sys.version_info < (3, 7):
     sys.stderr.write("error: Python 3.7+ required (Debian 10+ / Debian 13)\n")
     raise SystemExit(1)
 
 MAC_RE = re.compile(r"^[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}$", re.IGNORECASE)
+SIZE_RE = re.compile(r"^(\d+)([KMG]?)$", re.IGNORECASE)
 MAX_USB_DEVICES = 100
 MAX_AUTOCONFIG_DEVICES = 1000
+DEFAULT_IMAGE_LABEL = "AR611ZTP"
+MIN_FAT32_BYTES = 64 * 1024 * 1024
 
 
 @dataclass
@@ -237,6 +244,224 @@ def write_text_lf(path: Path, text: str) -> None:
         fh.write(text)
 
 
+def parse_size(value: str) -> int:
+    """Parse 64M / 512M / 1G / bare bytes into integer byte count."""
+    raw = value.strip().replace(" ", "")
+    match = SIZE_RE.match(raw)
+    if not match:
+        raise ValueError(
+            "invalid --image-size {!r}; use e.g. 64M, 512M, 1G".format(value)
+        )
+    amount = int(match.group(1))
+    unit = match.group(2).upper()
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[unit]
+    return amount * mult
+
+
+def fat_directory(directory: str) -> str:
+    """Normalize Huawei DIRECTORY to FAT relative path ('' = root)."""
+    if not directory or directory.upper() == "DEFAULT":
+        return ""
+    path = directory.replace("\\", "/").strip("/")
+    return path
+
+
+def collect_payload_files(
+    devices: Sequence[DeviceEntry],
+    files_dir: Path,
+) -> Dict[str, Path]:
+    """
+    Map destination path inside the image -> source file on disk.
+
+    Destination is FILENAME under DEVICE.directory (DEFAULT = image root).
+    """
+    mapping: Dict[str, Path] = {}
+    missing: List[str] = []
+    for device in devices:
+        sub = fat_directory(device.directory)
+        for _ftype, filename in device.deployment_files():
+            name = Path(filename).name
+            if not name:
+                continue
+            dest = "{}/{}".format(sub, name) if sub else name
+            src = files_dir / name
+            if not src.is_file():
+                # also try path as given in CSV (relative/absolute)
+                alt = Path(filename)
+                if not alt.is_file():
+                    alt = files_dir / filename
+                if alt.is_file():
+                    src = alt
+                else:
+                    missing.append(str(src))
+                    continue
+            existing = mapping.get(dest)
+            if existing and existing.resolve() != src.resolve():
+                raise ValueError(
+                    "conflicting sources for {}: {} vs {}".format(dest, existing, src)
+                )
+            mapping[dest] = src
+    if missing:
+        raise ValueError(
+            "deployment file(s) not found under {}:\n  - {}".format(
+                files_dir, "\n  - ".join(sorted(set(missing)))
+            )
+        )
+    return mapping
+
+
+def required_image_bytes(payload: Dict[str, Path], ini_text: str) -> int:
+    total = len(ini_text.encode("ascii"))
+    # optional second copy USB_AR.ini
+    total += len(ini_text.encode("ascii"))
+    for src in payload.values():
+        total += src.stat().st_size
+    # FAT metadata / slack
+    total = int(total * 1.15) + 8 * 1024 * 1024
+    if total < MIN_FAT32_BYTES:
+        total = MIN_FAT32_BYTES
+    # round up to 1 MiB
+    return ((total + 1024 * 1024 - 1) // (1024 * 1024)) * (1024 * 1024)
+
+
+def _run(cmd: Sequence[str], env: Optional[dict] = None) -> None:
+    try:
+        subprocess.run(
+            list(cmd),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError(
+            "command not found: {} (Debian: sudo apt install -y dosfstools mtools)".format(
+                cmd[0]
+            )
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            "command failed: {}\n{}".format(" ".join(cmd), err or exc)
+        ) from exc
+
+
+def _mtools_env() -> dict:
+    env = os.environ.copy()
+    env["MTOOLS_SKIP_CHECK"] = "1"
+    return env
+
+
+def _ensure_fat_dirs(image: Path, dest_paths: Sequence[str], env: dict) -> None:
+    dirs: Set[str] = set()
+    for dest in dest_paths:
+        parts = Path(dest).parts
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+    for directory in sorted(dirs, key=lambda d: d.count("/")):
+        # mmd fails if exists; ignore that case
+        try:
+            subprocess.run(
+                ["mmd", "-i", str(image), "::{}".format(directory)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or b"").decode("utf-8", errors="replace").lower()
+            if "exists" not in err and "file exists" not in err:
+                raise ValueError(
+                    "mmd failed for ::{}: {}".format(directory, err or exc)
+                ) from exc
+
+
+def create_fat32_image(
+    image_path: Path,
+    ini_text: str,
+    payload: Dict[str, Path],
+    size_bytes: int,
+    label: str = DEFAULT_IMAGE_LABEL,
+    ini_name: str = "usb.ini",
+    also_usb_ar: bool = True,
+) -> None:
+    """
+    Create a raw FAT32 disk image with usb.ini (+ optional USB_AR.ini) and payload files.
+
+    Requires Linux tools: mkfs.vfat (dosfstools), mcopy/mmd (mtools). No root needed.
+    """
+    if os.name == "nt":
+        raise ValueError(
+            "--image is supported on Linux only (use Debian host with dosfstools+mtools)"
+        )
+    for tool in ("mkfs.vfat", "mcopy", "mmd"):
+        if shutil.which(tool) is None:
+            raise ValueError(
+                "missing {!r}; install: sudo apt install -y dosfstools mtools".format(
+                    tool
+                )
+            )
+    if size_bytes < MIN_FAT32_BYTES:
+        raise ValueError(
+            "--image-size too small (min {} bytes / 64M)".format(MIN_FAT32_BYTES)
+        )
+    label = (label or DEFAULT_IMAGE_LABEL).upper().replace(" ", "")[:11]
+
+    image_path = image_path.resolve()
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    if image_path.exists():
+        image_path.unlink()
+
+    # sparse-ish empty file
+    with image_path.open("wb") as fh:
+        fh.truncate(size_bytes)
+
+    _run(
+        [
+            "mkfs.vfat",
+            "-F",
+            "32",
+            "-n",
+            label,
+            str(image_path),
+        ]
+    )
+
+    env = _mtools_env()
+    with tempfile.TemporaryDirectory(prefix="ar611-ztp-") as tmp:
+        tmp_path = Path(tmp)
+        ini_path = tmp_path / "usb.ini"
+        write_text_lf(ini_path, ini_text)
+
+        _run(["mcopy", "-i", str(image_path), "-o", str(ini_path), "::{}".format(ini_name)], env=env)
+        if also_usb_ar and ini_name.lower() != "usb_ar.ini":
+            _run(
+                [
+                    "mcopy",
+                    "-i",
+                    str(image_path),
+                    "-o",
+                    str(ini_path),
+                    "::USB_AR.ini",
+                ],
+                env=env,
+            )
+
+        _ensure_fat_dirs(image_path, list(payload.keys()), env)
+        for dest, src in sorted(payload.items()):
+            _run(
+                [
+                    "mcopy",
+                    "-i",
+                    str(image_path),
+                    "-o",
+                    str(src),
+                    "::{}".format(dest),
+                ],
+                env=env,
+            )
+
+
 def build_usb_ini(
     devices: Sequence[DeviceEntry],
     sn: str,
@@ -372,6 +597,42 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Print INI to stdout instead of writing a file",
     )
+    p.add_argument(
+        "--image",
+        type=Path,
+        default=None,
+        metavar="PATH.img",
+        help=(
+            "Build FAT32 disk image with usb.ini + deployment files "
+            "(Linux: needs dosfstools + mtools)"
+        ),
+    )
+    p.add_argument(
+        "--image-size",
+        default="auto",
+        help="Image size: auto (default) or e.g. 64M, 512M, 1G",
+    )
+    p.add_argument(
+        "--image-label",
+        default=DEFAULT_IMAGE_LABEL,
+        help="FAT volume label (default: AR611ZTP, max 11 chars)",
+    )
+    p.add_argument(
+        "--files-dir",
+        type=Path,
+        default=Path("."),
+        help="Directory with cfg/cc/pat/dat files to pack into the image (default: .)",
+    )
+    p.add_argument(
+        "--ini-name",
+        default="usb.ini",
+        help="Index filename inside the image (default: usb.ini)",
+    )
+    p.add_argument(
+        "--no-usb-ar-copy",
+        action="store_true",
+        help="Do not also write USB_AR.ini (Huawei alias) into the image",
+    )
     return p.parse_args(argv)
 
 
@@ -407,6 +668,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         devices = [parse_device_arg(item, defaults) for item in args.device]
 
+    if args.image and args.mode != "usb":
+        raise ValueError("--image requires --mode usb")
+    if args.image and args.dry_run:
+        raise ValueError("--image cannot be used with --dry-run")
+
     if args.mode == "usb":
         text = build_usb_ini(
             devices,
@@ -421,10 +687,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out = args.output or default_out
     if args.dry_run:
         sys.stdout.write(text)
-    else:
-        write_text_lf(out, text)
+        return 0
+
+    write_text_lf(out, text)
+    print("Wrote {} device(s) [{}] -> {}".format(len(devices), args.mode, out))
+
+    if args.image:
+        payload = collect_payload_files(devices, args.files_dir)
+        if args.image_size.strip().lower() == "auto":
+            size_bytes = required_image_bytes(payload, text)
+        else:
+            size_bytes = parse_size(args.image_size)
+        create_fat32_image(
+            args.image,
+            ini_text=text,
+            payload=payload,
+            size_bytes=size_bytes,
+            label=args.image_label,
+            ini_name=args.ini_name,
+            also_usb_ar=not args.no_usb_ar_copy,
+        )
         print(
-            "Wrote {} device(s) [{}] -> {}".format(len(devices), args.mode, out)
+            "FAT32 image -> {} ({} MiB, {} file(s) + {})".format(
+                args.image,
+                size_bytes // (1024 * 1024),
+                len(payload),
+                args.ini_name,
+            )
+        )
+        print(
+            "Write to USB (DESTROY disk): sudo dd if={} of=/dev/sdX bs=4M status=progress conv=fsync".format(
+                args.image
+            )
         )
     return 0
 

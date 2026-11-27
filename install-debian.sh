@@ -26,3 +26,11 @@ echo "Run: generate-ar611-ztp-ini --help"
 if ! python3 -c 'import openpyxl' >/dev/null 2>&1; then
   echo "Note: for --xlsx install: sudo apt install -y python3-openpyxl"
 fi
+
+# Optional FAT32 image support (--image)
+missing=""
+command -v mkfs.vfat >/dev/null 2>&1 || missing="$missing dosfstools"
+command -v mcopy >/dev/null 2>&1 || missing="$missing mtools"
+if [ -n "$missing" ]; then
+  echo "Note: for --image FAT32 .img install: sudo apt install -y$missing"
+fi
